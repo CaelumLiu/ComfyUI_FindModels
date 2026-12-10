@@ -698,7 +698,11 @@ async function refreshDownloadJobs() {
         });
         removeResolvedModel(job.original);
         // 刚下载完的文件服务端已经收录，但页面下拉还是旧的：先同步，避免节点继续报“值不在列表”。
-        await refreshNodeCombos(`download: ${job.original}`, { force: true });
+        await refreshNodeCombos(`download: ${job.original}`, {
+          force: true,
+          nodeIds: [job.node_id],
+          modelNames: [job.original, job.filename, job.result?.relative_name],
+        });
         scheduleScan(0, true);
         scheduleEnrichedScan();
       }
@@ -1539,59 +1543,113 @@ async function applyMatchEverywhere(model) {
 }
 
 // ── 节点下拉同步 ──────────────────────────────────────────────────────────
-// ComfyUI 只在页面加载时抓一次 object_info。模型是在页面打开之后才放进目录
-// （或刚下载完）时，服务端已经认得它，前端下拉仍是旧列表，节点就会挂红框
-// “值不在列表”。这里只在确实落后于服务端时让前端重载节点定义。
+// ComfyUI 只在页面加载时抓一次 /object_info。模型是页面打开之后才放进目录（或刚
+// 下载完）时，服务端已经认得它，前端下拉还是旧列表：节点挂红框「值不在列表」、
+// 下拉里根本选不到这个文件，点执行会被前端校验直接拦下。
+//
+// 官方唯一能整体改写控件 options.values 的入口是 app.reloadNodeDefs(defs)
+// （app.refreshComboInNodes() 内部走的就是它，Vue 渲染的节点定义也会一起同步）。
+// 但它默认拉全量 /object_info：两百多个节点、几 MB JSON，拉完页面要僵住几十秒
+// —— 这正是「下载完就整站冻住」的来源。
+// 这里只对真正受影响的节点类型单独取 /object_info/<Type>（单类约 0.1 秒），再把
+// 这份局部定义交给同一个入口：结果与按 F5 一致，代价只有几个类。
 const comboRefresh = { running: false, lastAt: 0 };
+const COMBO_DEF_TIMEOUT_MS = 6000;
+// 整批重载的总时限：超过就带着已拿到的类型收工，绝不因为某个节点类卡住而拖住面板
+const COMBO_DEF_DEADLINE_MS = 8000;
+const COMBO_DEF_MAX_TYPES = 12;
 
-function comboOptionValues(node, widgetName) {
-  const widget = node?.widgets?.find((item) => item.name === widgetName);
-  const raw = widget?.options?.values;
+
+function graphNodeById(nodeId) {
+  if (nodeId === null || nodeId === undefined || nodeId === "") return null;
+  const numeric = Number(nodeId);
+  return app.graph?.getNodeById?.(Number.isNaN(numeric) ? nodeId : numeric)
+    || (app.graph?._nodes || []).find((item) => String(item.id) === String(nodeId))
+    // 子图内部节点的 id 是「容器id:内部id」，rootGraph 里找不到
+    || collectGraphNodes(app.graph, "", new Set()).find((entry) => entry.id === String(nodeId))?.node
+    || null;
+}
+
+function nodeTypeName(node) {
+  return node?.type || node?.comfyClass || "";
+}
+
+async function fetchNodeDef(type) {
   try {
-    const values = typeof raw === "function" ? raw() : raw;
-    return Array.isArray(values) ? values : null;
-  } catch {
+    const data = await get(`/object_info/${encodeURIComponent(type)}`, { timeoutMs: COMBO_DEF_TIMEOUT_MS });
+    return data && data[type] ? { [type]: data[type] } : null;
+  } catch (error) {
+    console.warn(`[ComfyUI_FindModels] 读取 ${type} 节点定义失败`, error);
     return null;
   }
 }
 
-function staleComboEntries(models) {
-  const graph = app?.graph;
-  if (!graph || !Array.isArray(models)) return [];
-  const nodes = graph._nodes || [];
-  const stale = [];
-  for (const model of models) {
-    if (model?.status !== "installed" || !model.name) continue;
-    const node = graph.getNodeById?.(model.node_id)
-      || nodes.find((item) => String(item.id) === String(model.node_id));
-    const values = node ? comboOptionValues(node, model.widget) : null;
-    if (!values || values.includes(model.name)) continue;
-    stale.push(`${model.widget}=${model.name}`);
-  }
-  return stale;
-}
-
-async function refreshNodeCombos(reason, { force = false } = {}) {
-  if (typeof app?.refreshComboInNodes !== "function") return false;
+// 只重载指定类型：等价于「按 F5 / 菜单 Refresh」，但不拉全量 /object_info
+async function reloadComboDefs(types, reason) {
+  const list = [...new Set((Array.isArray(types) ? types : []).filter((type) => typeof type === "string" && type))]
+    .slice(0, COMBO_DEF_MAX_TYPES);
+  if (!list.length) return false;
   if (comboRefresh.running) return false;
-  if (!force && Date.now() - comboRefresh.lastAt < 8000) return false;
   comboRefresh.running = true;
   comboRefresh.lastAt = Date.now();
   try {
-    await app.refreshComboInNodes();
+    const started = Date.now();
+    const defs = {};
+    for (const type of list) {
+      if (Date.now() - started > COMBO_DEF_DEADLINE_MS) break;
+      const bundle = await fetchNodeDef(type);
+      if (bundle) Object.assign(defs, bundle);
+    }
+    const loaded = Object.keys(defs);
+    if (!loaded.length) return false;
+    if (typeof app?.reloadNodeDefs === "function") {
+      await app.reloadNodeDefs(defs);
+    } else if (typeof app?.refreshComboInNodes === "function") {
+      // 老前端没有单类入口，只能退回官方的全量刷新
+      await app.refreshComboInNodes();
+    } else {
+      return false;
+    }
+    for (const entry of collectGraphNodes(app.graph, "", new Set())) {
+      entry.node?.setDirtyCanvas?.(true, true);
+    }
+    app.graph?.setDirtyCanvas?.(true, true);
+    app.canvas?.setDirty?.(true, true);
+    // 选项换了不等于红框会自己消失：原生账本必须按新定义重算一次
+    const settled = await refreshNativeMissingModels(reason);
+    console.info(`[ComfyUI_FindModels] 已重载节点下拉（${reason}）：${loaded.join(", ")}${settled ? "" : "（缺失模型账本未能重算）"}`);
     return true;
   } catch (error) {
-    console.warn(`[ComfyUI_FindModels] 刷新节点下拉失败（${reason}）`, error);
+    console.warn(`[ComfyUI_FindModels] 重载节点下拉失败（${reason}）`, error);
     return false;
   } finally {
     comboRefresh.running = false;
   }
 }
 
-// 扫描用的是服务端最新的文件列表；若前端下拉缺了服务端已装的文件，就重载一次节点定义。
-// 后端返回的 stale_options 是「文件确实在、写法逐字一致、只是前端选项是旧的」那一类：
-// 这类不能靠 reloadNodeDefs（它不重写已创建控件的 options.values），要按前端自己的
-// addToComboValues 语义把值补进控件选项，红框与内置「工作流总览」的缺失提示才会立刻消失。
+// ComfyUI 自带一份「缺失模型」账本，并据此给节点打 node.has_errors（画布红框、
+// 输入槽红边、右侧「缺失模型」条目）。它只在加载工作流/手动刷新时算一次，
+// 我们把控件选项换成最新的它并不知道 —— 于是出现「面板缺失 0，节点还红着」。
+// reloadDefs:false 是关键：定义我们刚按类型取过，这里只要它按现有定义重算一遍，
+// 绝不能再拉一次全量 /object_info（那就是 1.58.2 的冻结）。
+async function refreshNativeMissingModels(reason) {
+  if (typeof app?.refreshMissingModels !== "function") return false;
+  try {
+    await app.refreshMissingModels({ silent: true, reloadDefs: false });
+    app.graph?.setDirtyCanvas?.(true, true);
+    app.canvas?.setDirty?.(true, true);
+    console.info(`[ComfyUI_FindModels] 已重算缺失模型（${reason}）`);
+    return true;
+  } catch (error) {
+    console.warn(`[ComfyUI_FindModels] 重算缺失模型失败（${reason}）`, error);
+    return false;
+  }
+}
+
+// 扫描用的是服务端最新的文件列表；若前端下拉缺了服务端已装的文件，就补值 + 重载下拉。
+// 后端 stale_options 是「文件确实在、写法逐字一致、只是前端选项是旧的」那一类：
+// 先按前端 addToComboValues 语义把值补进控件选项（红框与内置「工作流缺失」提示立刻
+// 消失），再按类型重载定义（下拉整份换成最新的，用户也能自己换别的文件）。
 const attemptedStaleCombos = new Set();
 
 function adoptStaleComboValues(staleOptions) {
@@ -1600,9 +1658,7 @@ function adoptStaleComboValues(staleOptions) {
     if (!item || !item.widget || !item.name) continue;
     const key = `${item.node_id}:${item.widget}:${item.name}`;
     if (attemptedStaleCombos.has(key)) continue;
-    const node = (app.graph?._nodes || []).find((candidate) => String(candidate.id) === String(item.node_id))
-      || collectGraphNodes(app.graph, "", new Set())
-        .find((entry) => String(entry.id) === String(item.node_id))?.node;
+    const node = graphNodeById(item.node_id);
     const widget = (node?.widgets || []).find((candidate) => candidate.name === item.widget);
     const values = widget?.options?.values;
     if (!widget || !Array.isArray(values)) continue;
@@ -1614,16 +1670,66 @@ function adoptStaleComboValues(staleOptions) {
   return adopted;
 }
 
-async function syncCombosWithScan(models, staleOptions = []) {
+// 一次扫描收尾：补值（立刻生效）+ 按类型重载下拉（下拉里能看到、能换、校验通过）。
+// refreshTypes 由后端按「文件在、节点能加载」的引用给出，只有显式「重新扫描」才传，
+// 后台轮询不重载，避免无谓的网络与重绘。
+async function syncCombosWithScan({ staleOptions = [], refreshTypes = [] } = {}) {
   const adopted = adoptStaleComboValues(staleOptions);
   if (adopted.length) {
     console.info(`[ComfyUI_FindModels] 已把 ${adopted.length} 个后端确认存在的模型补进控件下拉选项`);
     // 补进下拉后节点不再缺失，ComfyUI 加载时那条提示必须一起撤掉
     dismissStaleMissingToasts(adopted);
   }
-  const stale = staleComboEntries(models);
-  if (!stale.length) return false;
-  return refreshNodeCombos(`scan: ${[...new Set(stale)].slice(0, 3).join(", ")}`);
+  if (!refreshTypes.length) {
+    if (adopted.length) await refreshNativeMissingModels("scan:adopt");
+    return adopted.length > 0;
+  }
+  const reloaded = await reloadComboDefs(refreshTypes, "scan");
+  if (reloaded && adopted.length) dismissStaleMissingToasts(adopted);
+  return reloaded;
+}
+
+// 控件值与模型名是否同一个文件：全名比一次，再比一次 basename（子目录/前缀写法都能覆盖）
+function widgetRefersToModel(value, names) {
+  const raw = typeof value === "string" ? value.trim() : "";
+  if (!raw) return false;
+  const short = raw.split(/[\\/]/).pop().toLowerCase();
+  return names.some((name) => {
+    const wanted = String(name || "").trim();
+    if (!wanted) return false;
+    return raw === wanted
+      || raw.toLowerCase() === wanted.toLowerCase()
+      || short === wanted.split(/[\\/]/).pop().toLowerCase();
+  });
+}
+
+// 从模型库发起的下载没有 node_id（不是从某个节点点的「下载」），
+// 这时按文件名反查画布里引用它的控件，取所属节点类型 —— 否则重载无从谈起。
+function typesReferencingModels(names) {
+  const wanted = (Array.isArray(names) ? names : []).filter(Boolean);
+  if (!wanted.length) return [];
+  const types = [];
+  for (const entry of collectGraphNodes(app.graph, "", new Set())) {
+    const node = entry.node;
+    if (!node || node.mode === 4 || node.mode === 2) continue;
+    const hit = (node.widgets || []).some((widget) =>
+      widget && (widget.type === "combo" || Array.isArray(widget.options?.values))
+      && widgetRefersToModel(widget.value, wanted));
+    if (hit) types.push(nodeTypeName(node));
+  }
+  return types.filter(Boolean);
+}
+
+// 下载完成这类「只知道节点 id / 只知道文件名」的场景：反查出类型后重载；
+// 反查不到就什么都不做 —— 宁可不动，也不能再退回全量 /object_info 把页面拖死。
+async function refreshNodeCombos(reason, { force = false, nodeIds = [], modelNames = [] } = {}) {
+  if (!force && Date.now() - comboRefresh.lastAt < 8000) return false;
+  const types = [
+    ...(Array.isArray(nodeIds) ? nodeIds : []).map((nodeId) => nodeTypeName(graphNodeById(nodeId))),
+    ...typesReferencingModels(modelNames),
+  ].filter(Boolean);
+  if (!types.length) return false;
+  return reloadComboDefs(types, reason);
 }
 
 // 后端已确认“文件就在该节点的模型目录里（含嵌套子目录）且可加载”的引用：把控件改指向真实相对路径。
@@ -1708,6 +1814,9 @@ function localElsewhereHtml(model) {
 //   认得出 —— 选中 + 短暂描边脉冲。只挂 canvas.onDrawForeground，绝不改节点的 color / bgcolor /
 //             flags —— 那些字段会被序列化进工作流，闪一下就把颜色写进用户的 .json 是不行的。
 const LOCATE_FLASH_MS = 1400;
+// 「定位引用节点」固定落到 224%：小部件（模型名、强度）才看得清。
+// 只在这一条动作里生效，不写进任何全局默认值；其它操作仍按用户当前档位。
+const LOCATE_ZOOM_PERCENT = 224;
 let locateFlashStop = null;
 
 // 引用节点编号去重：referencing_nodes 可能为空，退回单个 node_id
@@ -1850,14 +1959,49 @@ function flashLocatedNode(node) {
   locateFlashStop = restore;
 }
 
+// 缩放档位：走 ds.changeScale —— 与滚轮、工具栏滑块同一条链路。它把新值写进 ds.state
+// （get/set 都是直接改 state），渲染帧里的 computeVisibleArea 检测到 state 变化就触发
+// ds.onChanged，canvasStore 靠这个回调更新工具栏百分比；同时它按 min_scale/max_scale
+// 夹取、以视口中心为锚重算 offset。直接写 ds.scale 虽然同样会动 state，但不夹取、不重算
+// 锚点，越界或被配置限制时控件显示的档位就会和画布对不上。
+function applyCanvasZoomPercent(canvas, percent) {
+  const ds = canvas?.ds;
+  const target = Number(percent);
+  if (!ds || !Number.isFinite(target) || target <= 0) return false;
+  const ratio = target / 100;
+  const element = ds.element || canvas.canvas;
+  const width = Number(element?.width) || 0;
+  const height = Number(element?.height) || 0;
+  try {
+    if (element && typeof ds.changeScale === "function") {
+      // changeScale 对同值会提前 return，这里先比一下，免得白标脏
+      if (Math.abs((Number(ds.scale) || 0) - ratio) > 1e-4) {
+        ds.changeScale(ratio, [width * 0.5, height * 0.5]);
+      }
+      return true;
+    }
+  } catch (error) {
+    console.warn("[ComfyUI_FindModels] 设置缩放失败，退回直接赋值", error);
+  }
+  // 兜底：没有 changeScale 的版本只改 scale，offset 由后面的 centerOnNode 兜住
+  ds.scale = ratio;
+  return true;
+}
+
 // 视口 + 选中：先定缩放再居中，最后选中并重绘
-function focusCanvasNode(node) {
+// zoomPercent 只有「定位引用节点」会传；不传则保持原行为（越界才纠正），
+// 别的操作不受这条影响。
+function focusCanvasNode(node, { zoomPercent = 0 } = {}) {
   const canvas = app.canvas;
   const ds = canvas.ds;
   if (ds) {
-    const scale = Number(ds.scale) || 1;
-    // 缩得太小点过去只有一个像素、太大又看不到全貌：只在越界时纠正，不覆盖用户习惯的档位
-    if (scale < 0.5 || scale > 1.6) ds.scale = 0.85;
+    if (zoomPercent > 0) {
+      applyCanvasZoomPercent(canvas, zoomPercent);
+    } else {
+      const scale = Number(ds.scale) || 1;
+      // 缩得太小点过去只有一个像素、太大又看不到全貌：只在越界时纠正，不覆盖用户习惯的档位
+      if (scale < 0.5 || scale > 1.6) applyCanvasZoomPercent(canvas, 85);
+    }
   }
   if (typeof canvas.centerOnNode === "function") {
     canvas.centerOnNode(node);
@@ -1942,7 +2086,7 @@ function locateReferenceNode(ids, button) {
     }
     const nested = found.ancestors.length > 0;
     const target = nested ? found.ancestors[0] : found.node;
-    focusCanvasNode(target);
+    focusCanvasNode(target, { zoomPercent: LOCATE_ZOOM_PERCENT });
     flashLocatedNode(target);
     rememberLocateIndex(list, index);
     if (button && total > 1) {
@@ -6124,7 +6268,11 @@ async function scan(quiet = false, { quick = false, fresh = false, timeoutMs = R
     localScanState = { ...localScanState, source: fresh ? "fresh" : "quick", signature };
     if (quick) scheduleEnrichedScan();
     // 服务端已经认得、页面下拉还没跟上的模型：让节点定义重载一次，红框随之消失。
-    void syncCombosWithScan(result.models, result.stale_options);
+    void syncCombosWithScan({
+      staleOptions: result.stale_options,
+      // 只有显式「重新扫描」才重载下拉：它就是「刚下好 → 立刻能选、能跑」的入口
+      refreshTypes: fresh ? result.refresh_types : [],
+    });
   } catch (error) {
     if (requestId !== scanRequestId) return;
     updateToolbarButton(null, "扫描失败");

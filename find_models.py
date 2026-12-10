@@ -161,6 +161,9 @@ QUARK_AUTH_CONFIG = Path(__file__).with_name("quark_auth.json")
 CLIENT_ID_HEADER = "X-FindModels-Client"
 LOCAL_USER_KEY = "local"
 _CURRENT_USER: contextvars.ContextVar[str] = contextvars.ContextVar("findmodels_user_key", default="")
+# 是否允许本机默认身份“认领”最近更新的那份登录态。只有来自 loopback 的请求才允许：
+# 局域网其他访问者仍各看各的，隔离边界不变。
+_ALLOW_LOCAL_BORROW: contextvars.ContextVar[bool] = contextvars.ContextVar("findmodels_allow_adopt", default=True)
 QUARK_INDEX_CONFIG = Path(__file__).with_name("quark_library_index.json")
 # 模型库分享链接（用户可增删）：只落盘在用户本机，缺省为空，不内置任何默认库
 QUARK_LIBRARIES_CONFIG = Path(__file__).with_name("quark_libraries.json")
@@ -290,10 +293,19 @@ def _current_user_key() -> str:
     return _CURRENT_USER.get() or LOCAL_USER_KEY
 
 
+def _is_loopback_request(request: Any) -> bool:
+    """请求是否来自本机。没有对端信息时（进程内调用 / 单元测试）按本机处理。"""
+    peer = str(getattr(request, "remote", "") or "").strip()
+    if not peer:
+        return True
+    return peer in {"127.0.0.1", "::1", "localhost"} or peer.startswith("127.")
+
+
 def _bind_request_user(request: Any) -> str:
     """绑定当前请求的访问者身份；contextvar 在同协程与其派生的任务内生效。"""
     key = _storage_key(_identity_seed(request))
     _CURRENT_USER.set(key)
+    _ALLOW_LOCAL_BORROW.set(_is_loopback_request(request))
     return key
 
 
@@ -397,6 +409,42 @@ def _read_auth_record(path: Path) -> dict[str, Any] | None:
     return record
 
 
+def _borrow_newest_auth_record() -> dict[str, Any] | None:
+    """本机默认身份还没有记录时，借用最近更新的那份可用登录态（只读，不落盘）。
+
+    场景：Cookie 是在带 ``X-FindModels-Client`` 的浏览器里保存的（落在 ``u_<hash>.json``），
+    而命令行、另一个浏览器、清过 localStorage 的页面没有这个头，会落到 local。
+    旧行为下这些入口一律显示「未配置」，本机明明有可用登录态却用不上。
+
+    只借用带 Cookie、且未被判失效的记录。这里刻意不写 ``local.json``：
+    读取状态不该产生副作用（否则每跑一次单测都会动真实登录态目录）；
+    持久化交给后续显式保存 / 校验回写。
+    """
+    candidates: list[tuple[float, str, dict[str, Any]]] = []
+    try:
+        paths = sorted(QUARK_AUTH_DIR.glob("u_*.json"))
+    except OSError:
+        return None
+    for path in paths:
+        try:
+            record = _read_auth_record(path)
+        except (OSError, quark_auth_crypto.AuthCryptoError):
+            continue
+        if not record or not str(record.get("cookie") or ""):
+            continue
+        if record.get("valid") is False:
+            continue
+        candidates.append((_float_value(record.get("saved_at")) or 0.0, path.name, record))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _, source, record = candidates[0]
+    borrowed = dict(record)
+    borrowed["user_key"] = LOCAL_USER_KEY
+    borrowed["borrowed_from"] = source
+    return borrowed
+
+
 def _load_auth_record(user_key: str) -> dict[str, Any]:
     """按用户取登录态记录；读取失败时返回带 ``error`` 的空记录，不抛异常。"""
     path = _quark_cookie_path(user_key)
@@ -430,6 +478,11 @@ def _load_auth_record(user_key: str) -> dict[str, Any]:
         except quark_auth_crypto.AuthCryptoError as error:
             _AUTH_READ_ERRORS[user_key] = str(error)
             return {"cookie": "", "error": str(error), "configured_file": True, "user_key": user_key}
+    if user_key == LOCAL_USER_KEY and _ALLOW_LOCAL_BORROW.get():
+        borrowed = _borrow_newest_auth_record()
+        if borrowed is not None:
+            _AUTH_READ_ERRORS.pop(user_key, None)
+            return borrowed
     _AUTH_READ_ERRORS.pop(user_key, None)
     return {"cookie": "", "user_key": user_key}
 
@@ -1005,12 +1058,6 @@ def _load_external_folders() -> list[Path]:
     if not isinstance(raw, list):
         raw = [data.get("path")] if data.get("path") else []
     return _normalize_folders(raw)
-
-
-def _load_external_folder() -> Path | None:
-    """第一个外部模型库目录（单目录调用方的兼容入口）。"""
-    folders = _load_external_folders()
-    return folders[0] if folders else None
 
 
 def _save_external_folders(values: list[Any]) -> list[Path]:

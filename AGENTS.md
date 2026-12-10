@@ -165,7 +165,8 @@ cd ComfyUI_FindModels
 从仓库根目录执行：
 
 ```powershell
-python -m unittest discover -s tests
+# 必须走脚本：python_embeded 带 python313._pth，cwd 不进 sys.path，直接 discover 会导入失败
+python scripts\run-tests.py
 node --check web\find_models.js
 python -B -c "import ast, pathlib; [ast.parse(p.read_text(encoding='utf-8'), filename=str(p)) for p in pathlib.Path('.').glob('*.py')]; print('python syntax ok')"
 git diff --check

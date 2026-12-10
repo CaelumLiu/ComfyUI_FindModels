@@ -4,24 +4,11 @@ import unittest
 from pathlib import Path
 
 
-class Routes:
-    def post(self, path):
-        return lambda function: function
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _comfy_stubs import install  # noqa: E402
 
-    def get(self, path):
-        return lambda function: function
+folder_paths = install()
 
-
-server = types.ModuleType("server")
-server.PromptServer = types.SimpleNamespace(instance=types.SimpleNamespace(routes=Routes()))
-folder_paths = types.ModuleType("folder_paths")
-folder_paths.get_filename_list = lambda category: []
-folder_paths.get_folder_paths = lambda category: []
-folder_paths.filename_list_cache = {}
-folder_paths.models_dir = str(Path.cwd() / "models")
-folder_paths.folder_names_and_paths = {}
-sys.modules.setdefault("server", server)
-sys.modules.setdefault("folder_paths", folder_paths)
 sys.path.insert(0, str(Path.cwd().parent))
 
 from ComfyUI_FindModels.find_models import (  # noqa: E402

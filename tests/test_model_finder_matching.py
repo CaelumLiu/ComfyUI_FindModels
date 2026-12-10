@@ -269,3 +269,63 @@ class ConnectedWidgetTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class StaleOptionSpellingTests(unittest.TestCase):
+    """子目录模型的 stale_options 必须保留反斜杠原样写法。
+
+    前端把它 push 进控件 options.values 后，ComfyUI 按字面比对才会通过；
+    回传 normalize 后的 ``Qwen/...`` 会让节点一直标红（2026-12-04 实测）。
+    """
+
+    def test_subfolder_literal_keeps_backslash(self):
+        literal = "Qwen\\qwen_image_2.1_turbo_int8_convrot.safetensors"
+        payload = {"nodes": [{"id": 7, "type": "UNETLoader", "widgets": [
+            widget(literal, option_exact=False, name="unet_name"),
+        ]}]}
+        result = analyze(payload, lambda category: [literal])
+        self.assertEqual(result["summary"]["installed"], 1)
+        self.assertEqual(result["stale_options"], [{
+            "node_id": "7", "widget": "unet_name", "name": literal,
+        }])
+class RefreshTypeTests(unittest.TestCase):
+    """「重新扫描」要按类型重载下拉，后端必须告诉前端哪些类型受影响。
+
+    前端拿 refresh_types 逐个取 /object_info/<Type> 交给 app.reloadNodeDefs()，
+    等价于按 F5 但不拉全量。文件是页面加载之后才下好的话，控件下拉里没有它，
+    用户连选都选不到，点执行会被前端校验拦下（2026-12-04 的 VAE 案例）。
+    """
+
+    def test_installed_reference_reports_its_node_type(self):
+        payload = {"nodes": [{"id": 181, "type": "VAELoader", "widgets": [
+            widget("qwen_image_2.1_vae_bf16.safetensors", option_exact=False, name="vae_name"),
+        ]}]}
+        result = analyze(payload, lambda category: ["qwen_image_2.1_vae_bf16.safetensors"])
+        self.assertEqual(result["summary"]["installed"], 1)
+        self.assertEqual(result["refresh_types"], ["VAELoader"])
+
+    def test_adaptable_reference_is_included_and_deduped(self):
+        payload = {"nodes": [
+            {"id": 1, "type": "UNETLoader", "widgets": [
+                widget("Qwen/x.safetensors", option_exact=False, name="unet_name")]},
+            {"id": 2, "type": "UNETLoader", "widgets": [
+                widget("Qwen/y.safetensors", option_exact=False, name="unet_name")]},
+        ]}
+        files = ["Qwen\\x.safetensors", "Qwen\\y.safetensors"]
+        result = analyze(payload, lambda category: files)
+        self.assertEqual(result["summary"]["adaptable"], 2)
+        self.assertEqual(result["refresh_types"], ["UNETLoader"])
+
+    def test_inactive_node_type_is_not_reported(self):
+        """旁路 / 静音节点不影响本次运行，不占重载名额。"""
+        payload = {"nodes": [{"id": 3, "type": "VAELoader", "active": False, "widgets": [
+            widget("m.safetensors", option_exact=False, name="vae_name"),
+        ]}]}
+        result = analyze(payload, lambda category: ["m.safetensors"])
+        self.assertEqual(result["refresh_types"], [])
+
+    def test_no_model_reference_reports_nothing(self):
+        payload = {"nodes": [{"id": 4, "type": "KSampler", "widgets": [
+            {"name": "seed", "value": 42, "type": "number"},
+        ]}]}
+        result = analyze(payload, lambda category: [])
+        self.assertEqual(result["refresh_types"], [])

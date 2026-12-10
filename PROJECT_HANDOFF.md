@@ -1,9 +1,9 @@
 # ComfyUI_FindModels 项目交接文档
 
-> 更新时间：2026-06-18
+> 更新时间：2026-12-10
 > 当前分支：`main`
-> 当前项目版本：`1.58.2`
-> 上一发布基线：`v1.25.0`
+> 当前项目版本：`1.58.9`
+> 上一发布基线：`v1.26.9`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
 
@@ -107,7 +107,7 @@ flowchart LR
 - 目录列表存放在 `external_model_folder.json`，格式 `{"version": 2, "paths": [...]}`；
   旧版 `{"path": "..."}` 读取时自动兼容，下次保存才写成新格式。
 - `_load_external_folders()` / `_save_external_folders()` 是唯一读写入口，统一做去重、存在性校验
-  （上限 32 个）；`_load_external_folder()` 只作为“取第一个目录”的兼容入口保留。
+  （上限 32 个）；1.58.9 删除已无调用方的单数兼容入口 `_load_external_folder()`。
 - 接口：`GET /findmodels/external-folders`、`POST /findmodels/external-folders`（整体覆盖写入）、
   `POST /findmodels/folder/select`（只弹系统选目录对话框并返回路径，由前端决定加到哪个列表；
   旧的 `POST /findmodels/external-folder/select` 仍保留，语义变成“选一个并追加”）。
@@ -194,6 +194,46 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **测试入口必须走 `scripts/run-tests.py`（1.58.9）**：`python_embeded` 自带 `python313._pth`，_pth 模式下
+  cwd 不进 `sys.path`、`PYTHONPATH` 被忽略，所以 `python -m unittest discover -s tests` 必然
+  `ModuleNotFoundError: No module named 'plugin_market'`（实测 417 项 + 4 个导入错误）。
+  脚本先 `sys.path.insert(0, 仓库根)` 再 discover；只需跑一类时 `python scripts/run-tests.py locate_zoom`。
+- **转存目标目录字段只认 `to_pdir_fid`（1.58.6）**：夸克 `/share/sharepage/save` 会**静默忽略** `to_pdir_fid_id`，
+  文件直接落到根目录的「来自：分享」，而任务回传的 `save_as.to_pdir_fid` 正是那个错误落点 ——
+  拿它去校验会一路绿灯。保存后必须**以目标目录的实际列表为准**；落错先 `POST /file/move` 挪回，
+  挪不动报 `save_wrong_folder`。`/file/move` 是**异步/最终一致**：返回 `code=0` 后立刻 list 仍是原位置，数秒后才生效；对已挪走的文件重复调用回 `HTTP 400` —— 所以 `move_drive_file()` 只回布尔、不抛，且不要用「立刻 list 仍在校验」。
+- **改缩放走 `ds.changeScale`（1.58.8）**：它与滚轮/工具栏滑块同链路 —— 按 `min_scale`/`max_scale` 夹取、
+  以视口中心重算 `offset`，新值写进 `ds.state` 后由 `computeVisibleArea()` 触发 `ds.onChanged`，
+  `canvasStore` 靠这个回调刷 `scalePercentage`（`ds.scale` 的 get/set 也直接改 state，所以直接赋值同样会
+  同步百分比，差别在夹取与锚点）。定位固定 224%（`LOCATE_ZOOM_PERCENT`），经 `applyCanvasZoomPercent()` →
+  `changeScale(2.24, 视口中心)`；已在目标档位先比对再跳过，避免连点白标脏。该档位**只给定位用**，
+  不写全局默认值、不改缩放设置项，别的操作仍按用户当前档位（不传 `zoomPercent` 时保持「越界才纠正到 85%」）。
+- **红框 = ComfyUI 缺失模型账本，改完下拉必须让它重算（1.58.7）**：节点红框由 `node.has_errors` 驱动，
+  而 `has_errors` 来自 `useNodeErrorFlagSync` → `reconcileNodeErrorFlags`，输入含 `missingModelNodeIds`。
+  只换 `widget.options.values`（`app.reloadNodeDefs`）**不会**让账本重算，症状是「面板缺失 0、节点照旧红」。
+  必须在重载定义后调 `app.refreshMissingModels({silent: true, reloadDefs: false})`：
+  `reloadDefs:false` 不可省，否则它内部又去拉全量 `/object_info`。
+  下载完成若没有 `node_id`（从模型库发起），用 `typesReferencingModels()` 按文件名反查节点类型，
+  否则根本没有类型可重载。
+- **下拉刷新只走单类重载（1.58.5）**：`app.refreshComboInNodes()` 内部拉**全量** `/object_info`，页面会僵住几十秒；
+  正确姿势是 `app.reloadNodeDefs({"<Type>": def})`，`def` 取自 `/object_info/<Type>`（单类 0.07~0.25 s）。
+  它按 `node.type` 整体替换 `widget.options.values`，并在 `vueAppReady` 时同步 Vue 层，等价按 F5。
+  后端在 `/findmodels/scan` 结果里给 `refresh_types`（文件已在、节点能加载的引用所属类型，排除旁路/静音），
+  前端只在显式「重新扫描」时重载：单类 6 s 超时、整批 8 s 总时限、最多 12 类，失败只少刷新不阻塞。
+  「一键加载模型」只处理 `missing / adaptable`，对「文件已就位、前端下拉旧」无事可做 —— 该功能入口固定为「重新扫描」。
+  下载完成路径同样只按 `job.node_id` 反查类型重载，**不要**再退回全量刷新。
+- **下拉补值必须用原样写法（1.58.4）**：`Reference.name` 是 `normalize_path()` 之后的判断用值，**不能**直接下发给前端；
+  `stale_options` 一律回传 `Reference.raw`。ComfyUI 的组合框校验是字面比对，任何归一化写法都过不了。
+  排查口诀：面板说已就绪 + 画布仍标红 = 前端 `options.values` 里缺这个字面值，先核对分隔符，再怀疑磁盘。
+- **子目录布局**：`diffusion_models` 与 `loras` 都可能按系列分子目录（如 `Qwen\`）；工作流写死了子目录前缀时，
+  文件就必须落在对应子目录下，否则字面不命中。同卷可用硬链接补齐，零字节成本、不复制权重。
+- **登录态可见性（1.58.3）**：`_borrow_newest_auth_record()` 只在 `user_key == LOCAL_USER_KEY` 且请求来自 loopback 时生效，
+  只读借用最近一份可用记录，不落盘；写盘仍只走 `_update_auth_record` / `_verify_and_store`。
+  排查要点：**先分辨「Cookie 失效」与「身份读不到」**——拿 `_quark_member_state()` 直接验一次真实 Cookie，
+  再比 `_current_user_key()` 落到哪个文件；把「未配置」直接当成过期会白让用户重新登录。
+  **不要再用 CDP 从客户端同步 Cookie**：客户端不存 `__pus` / `__puus`，两路读取实测都是空，详见 1.58.3 记录。
+  测试侧：所有用到 `folder_paths` / `PromptServer` 桩的文件统一 `from _comfy_stubs import install`，
+  否则「先 import 的那个文件」会决定 `find_models` 看到哪份桩，整套跑时互相踩。
 - **死代码清理（1.58.2）**：扫描脚本在 `scratch/scan_dead_code.py`（AST + 词边界计数）、`scratch/scan_css_dead.py`、`scratch/scan_dup_logic.py`。
   判据只有一条：**全仓（含测试、含文档）只剩定义处那一处引用**才算死；带 `@routes.*` 装饰器的处理器不算（注册即引用）。
   **删之前先看有没有测试在测它**——`_direct_web_fallback` / `_quark_library_scope_text` 都有专属测试，函数与测试必须一起删，否则测试变成为死代码背书。

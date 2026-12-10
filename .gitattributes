@@ -2,3 +2,22 @@
 # 判成二进制：一旦被判成二进制，CRLF 就不再被规范化，`git diff --check` 会把每一行都
 # 报成 trailing whitespace，代码评审时也看不到真实改动。这里显式声明为文本。
 web/find_models.js text eol=crlf
+
+# 1.58.9：补齐其余文本类型的归一化声明。
+# 起因：core.autocrlf 只是本机 git 配置、不进仓库；换一台 core.autocrlf=false 的机器 clone 后，
+# .py/.md/.css 会按库内 LF 检出，在 Windows 上编辑一次就是整文件换行改动。
+# 库内现状已全部是 i/lf、工作区 w/crlf，加这些规则只固定检出行为，不改变内容。
+*.py    text eol=crlf
+*.md    text eol=crlf
+*.css   text eol=crlf
+*.toml  text eol=crlf
+*.txt   text eol=crlf
+*.json  text eol=crlf
+*.ps1   text eol=crlf
+*.bat   text eol=crlf
+*.svg   text
+
+# 位图固定为二进制，避免 git 反复尝试文本差异
+*.png   binary
+*.jpg   binary
+*.ico   binary

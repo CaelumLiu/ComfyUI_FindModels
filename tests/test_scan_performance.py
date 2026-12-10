@@ -20,29 +20,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 
-class Routes:
-    def post(self, path):
-        return lambda function: function
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _comfy_stubs import install  # noqa: E402
 
-    def get(self, path):
-        return lambda function: function
+folder_paths = install()
+# 其余测试模块一律复用这一份桩，保证 monkeypatch 对 find_models 可见
 
-
-server = types.ModuleType("server")
-server.PromptServer = types.SimpleNamespace(instance=types.SimpleNamespace(routes=Routes()))
-folder_paths = types.ModuleType("folder_paths")
-folder_paths.get_filename_list = lambda category: []
-folder_paths.get_folder_paths = lambda category: [str(Path.cwd() / "models" / category)]
-folder_paths.filename_list_cache = {}
-folder_paths.models_dir = str(Path.cwd() / "models")
-folder_paths.folder_names_and_paths = {
-    category: ([str(Path.cwd() / "models" / category)], set())
-    for category in ("loras", "checkpoints", "unet", "diffusion_models", "LLM")
-}
-sys.modules.setdefault("server", server)
-sys.modules.setdefault("folder_paths", folder_paths)
-# 插件模块引用的是 sys.modules 里登记的那份桩（可能来自先加载的测试模块）
-folder_paths = sys.modules["folder_paths"]
 sys.path.insert(0, str(Path.cwd().parent))
 sys.path.insert(0, str(Path.cwd()))
 

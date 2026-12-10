@@ -11,7 +11,7 @@
   --names "文件名|分类"      与插件 auto-fetch 相同语义
   --root                     模型根目录（默认 E:\\Project\\AIGC\\ComfyUI\\models）
   --save-dir                 显式覆盖落盘目录
-  --drive-folder             网盘转存目录名（默认 ComfyUI模型转存）
+  --drive-folder             网盘转存目录名（默认 AICG/ComfyUI模型转存，支持 a/b 多级）
   --cdp-port                 客户端调试端口（默认 9224）
   --timeout                  单文件下载超时秒（默认 7200）
   --delete-cloud             成功后删除网盘转存副本（默认保留）
@@ -42,6 +42,7 @@ LOCAL_API = "http://127.0.0.1:9128"
 DRIVE_API = "https://drive-pc.quark.cn/1/clouddrive"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36 quark/7.5.2"
 CDP_PORT_DEFAULT = 9224
+DRIVE_FOLDER_DEFAULT = "AICG/ComfyUI模型转存"
 # 插件进程内调用时由 find_models 注入：已验证的客户端 UA 与模型库配置（引擎不再反向 import 插件模块）
 QUARK_USER_AGENT_OVERRIDE = ""
 LIBRARIES_OVERRIDE: list[dict] = []
@@ -406,27 +407,88 @@ def share_file_list(cookie: str, pwd_id: str, stoken: str, pdir_fid: str = "0", 
     return (resp.get("data") or {}).get("list") or []
 
 
+def _drive_dir_list(cookie: str, pdir_fid: str, size: int = 100) -> list[dict]:
+    """读取某目录的直接子项（分页，最多 5 页）：目录项超过一页时不会漏判成「不存在」。"""
+    items: list[dict] = []
+    page = 1
+    while page <= 5:
+        resp = drive_api("GET", "/file/sort", cookie, params={
+            "pdir_fid": pdir_fid, "_page": str(page), "_size": str(size),
+            "_fetch_total": "1", "_sort": "file_type:asc,updated_at:desc",
+        })
+        if resp.get("code") != 0:
+            raise ClientError("list_failed", f"读取网盘目录失败 code={resp.get('code')}: {resp.get('message')}")
+        batch = (resp.get("data") or {}).get("list") or []
+        items.extend(batch)
+        if len(batch) < size:
+            break
+        page += 1
+    return items
+
+
 def ensure_drive_folder(cookie: str, folder_name: str) -> str:
-    """返回网盘转存目录 fid（不存在则创建）。"""
-    resp = drive_api("GET", "/file/sort", cookie, params={"pdir_fid": "0", "_page": "1", "_size": "100", "_fetch_total": "1", "_sort": "file_type:asc,updated_at:desc"})
-    for item in (resp.get("data") or {}).get("list") or []:
-        if item.get("file_name") == folder_name and item.get("dir"):
-            return str(item.get("fid"))
-    created = drive_api("POST", "/file", cookie, body={"pdir_fid": "0", "file_name": folder_name, "dir_path": "", "dir_init_lock": False})
-    if created.get("code") != 0:
-        raise ClientError("mkdir_failed", f"创建网盘目录失败 code={created.get('code')}: {created.get('message')}")
-    fid = ((created.get("data") or {}).get("fid"))
-    if not fid:
-        raise ClientError("mkdir_failed", "创建网盘目录成功但未返回 fid")
-    return str(fid)
+    """返回网盘转存目录 fid（不存在则创建）。
+
+    folder_name 支持多级路径，用 "/" 或 "\\" 分隔（如 "AICG/ComfyUI模型转存"）：
+    从根目录逐级查找，缺失的那一级当场创建，子目录创建在上一级 fid 下。
+    """
+    segments = [seg.strip() for seg in str(folder_name or "").replace("\\", "/").split("/") if seg.strip()]
+    if not segments:
+        raise ClientError("bad_folder", "网盘转存目录名为空")
+    parent_fid = "0"
+    for seg in segments:
+        found = ""
+        for item in _drive_dir_list(cookie, parent_fid):
+            if item.get("file_name") == seg and item.get("dir"):
+                found = str(item.get("fid"))
+                break
+        if found:
+            parent_fid = found
+            continue
+        created = drive_api("POST", "/file", cookie, body={
+            "pdir_fid": parent_fid, "file_name": seg, "dir_path": "", "dir_init_lock": False,
+        })
+        if created.get("code") != 0:
+            raise ClientError("mkdir_failed", f"创建网盘目录「{seg}」失败 code={created.get('code')}: {created.get('message')}")
+        fid = (created.get("data") or {}).get("fid")
+        if not fid:
+            raise ClientError("mkdir_failed", f"创建网盘目录「{seg}」成功但未返回 fid")
+        parent_fid = str(fid)
+    return parent_fid
+
+
+def move_drive_file(cookie: str, fid: str, from_fid: str, to_fid: str) -> bool:
+    """把已转存的文件挪进目标目录；失败返回 False（由调用方决定是否报错）。
+
+    `/file/move` 在夸克侧并不总是可用（实测对「来自：分享」里的文件会回 HTTP 400），
+    所以这里吞掉异常只回布尔值：移动只是补救手段，绝不能把整条下载链路带崩。
+    """
+    try:
+        resp = drive_api("POST", "/file/move", cookie, body={
+            "action": "move",
+            "filelist": [fid],
+            "to_pdir_fid": to_fid,
+            "exclude_fids": [],
+            "pdir_fid": from_fid,
+        })
+    except Exception as error:  # noqa: BLE001 - 移动是补救动作，失败只记日志
+        log(f"[转存] 移动文件失败 fid={fid}: {error}")
+        return False
+    return resp.get("code") == 0
 
 
 def save_share_file(cookie: str, hit: dict, to_folder_fid: str) -> dict:
-    """分享文件转存到自己网盘；返回转存后的文件信息（fid/size）。"""
+    """分享文件转存到自己网盘的指定目录；返回转存后的文件信息（fid/size）。
+
+    目标目录只能用 ``to_pdir_fid`` 传。历史实现写成 ``to_pdir_fid_id``，服务端直接
+    忽略该字段，文件被放进根目录下的「来自：分享」——「转存到 AICG/ComfyUI模型转存」
+    从未兑现，用户只能在「来自：分享」里看到副本。现在：正确字段 + 落地位置自愈
+    （服务端仍改存别处时主动 move 回目标目录）+ 最终以目标目录的实际列表为准。
+    """
     body = {
         "fid_list": [hit["fid"]],
         "fid_token_list": [hit["fid_token"]],
-        "to_pdir_fid_id": to_folder_fid,
+        "to_pdir_fid": to_folder_fid,
         "pwd_id": hit["share_id"],
         "stoken": hit["stoken"],
         "pdir_fid": "0",
@@ -457,20 +519,32 @@ def save_share_file(cookie: str, hit: dict, to_folder_fid: str) -> dict:
                 break
             if status not in (0, 1):
                 raise ClientError("save_task_failed", f"转存任务异常 status={status}: {tdata}")
-    # 优先用响应给出的实际保存位置（服务端可能改存默认目录或加重名后缀）
     if not saved_fids:
         raise ClientError("save_verify_failed", "转存响应未返回保存文件 fid")
-    listing = drive_api("GET", "/file/sort", cookie, params={"pdir_fid": actual_dir_fid or to_folder_fid, "_page": "1", "_size": "100", "_sort": "updated_at:desc"})
+    # 服务端仍存到了别处（历史行为就是忽略目标目录、落到根目录「来自：分享」）：挪回目标目录
+    landed_fid = actual_dir_fid or to_folder_fid
+    if landed_fid != to_folder_fid:
+        moved = sum(
+            1 for fid in saved_fids if move_drive_file(cookie, fid, landed_fid, to_folder_fid)
+        )
+        if not moved:
+            raise ClientError(
+                "save_wrong_folder",
+                f"转存落到了别的目录（fid={landed_fid}），移动回目标目录失败",
+            )
+        log(f"[转存] 服务端把文件存到了 fid={landed_fid}，已挪回目标目录 fid={to_folder_fid}")
+    # 一律以目标目录的实际列表为准：不猜、不沿用服务端回传的位置
+    listing = drive_api("GET", "/file/sort", cookie, params={"pdir_fid": to_folder_fid, "_page": "1", "_size": "100", "_sort": "updated_at:desc"})
     for item in (listing.get("data") or {}).get("list") or []:
         if str(item.get("fid")) in saved_fids and not item.get("dir"):
             return {
                 "fid": str(item.get("fid")),
                 "size": int(item.get("size") or 0),
-                "dir_fid": str(item.get("dir_fid") or actual_dir_fid or to_folder_fid),
+                "dir_fid": str(item.get("dir_fid") or to_folder_fid),
                 "file_name": str(item.get("file_name")),
-                "cloud_dir_fid": actual_dir_fid or to_folder_fid,
+                "cloud_dir_fid": to_folder_fid,
             }
-    raise ClientError("save_verify_failed", "转存完成但未在保存目录中找到文件")
+    raise ClientError("save_verify_failed", f"转存完成但目标目录（fid={to_folder_fid}）里找不到该文件")
 
 
 def delete_drive_file(cookie: str, fid: str, pdir_fid: str) -> None:
@@ -708,7 +782,7 @@ def download_via_client(
     expected_size: int | None = None,
     progress_cb=None,
     hit: dict | None = None,
-    drive_folder: str = "ComfyUI模型转存",
+    drive_folder: str = DRIVE_FOLDER_DEFAULT,
     cdp_port: int = CDP_PORT_DEFAULT,
     timeout: float = 7200,
     delete_cloud: bool = False,
@@ -891,7 +965,7 @@ def main() -> None:
     ap.add_argument("--names", required=True, help="模型文件名|分类  例如 \"Qwen3.8-27B-UD-Q3_K_XL.gguf|LLM\"")
     ap.add_argument("--root", default=DEFAULT_ROOT)
     ap.add_argument("--save-dir", default=None, help="覆盖落盘目录")
-    ap.add_argument("--drive-folder", default="ComfyUI模型转存")
+    ap.add_argument("--drive-folder", default=DRIVE_FOLDER_DEFAULT)
     ap.add_argument("--cdp-port", type=int, default=CDP_PORT_DEFAULT)
     ap.add_argument("--timeout", type=float, default=7200)
     ap.add_argument("--delete-cloud", action="store_true")

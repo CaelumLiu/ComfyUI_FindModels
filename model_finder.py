@@ -198,6 +198,7 @@ class Reference:
     def as_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
+            "raw": self.raw,
             "category": self.category,
             "node_id": self.node_id,
             "widget": self.widget,
@@ -725,8 +726,20 @@ def analyze(
         # 文件确实在、后端文件列表里有、只是前端那份下拉选项是旧的（文件在页面加载后才下好）。
         # 前端拿到这份清单后重载一次节点定义，红框与「缺失」提示会一起消失。
         "stale_options": [
-            {"node_id": item["node_id"], "widget": item["widget"], "name": item["name"]}
+            # 必须是控件里的原样写法：Reference.name 已被 normalize_path 转成正斜杠，
+            # 拿它补进下拉永远对不上控件值，节点会一直标红。
+            {"node_id": item["node_id"], "widget": item["widget"], "name": item.get("raw") or item["name"]}
             for item in results
             if item.get("option_stale") and item["node_id"] is not None and item["widget"] is not None
         ],
+        # 「文件已在、节点能加载」的引用所对应的节点类型：前端按类型单独取
+        # /object_info/<Type> 重载下拉（等价于按 F5，但不拉全量）。文件是页面加载之后
+        # 才下好的话，控件下拉里没有它，用户连选都选不到，执行也会被前端校验拦下。
+        "refresh_types": sorted({
+            str(item["node_type"])
+            for item in results
+            if item.get("node_type")
+            and not item.get("inactive")
+            and item["status"] in {"installed", "adaptable"}
+        }),
     }

@@ -854,10 +854,13 @@ class LocateReferenceNodeUiTests(unittest.TestCase):
         self.assertIn("引用节点 ${firstFailed} 已不存在", self.block)
 
     def test_zoom_is_fixed_before_centering(self):
-        body = self.block[self.block.index("function focusCanvasNode(node) {"):]
+        body = self.block[self.block.index("function focusCanvasNode(node, { zoomPercent = 0 } = {}) {"):]
         body = body[: body.index("function nodeStateHints(node) {")]
-        self.assertIn("if (scale < 0.5 || scale > 1.6) ds.scale = 0.85;", body)
-        self.assertLess(body.index("ds.scale = 0.85"), body.index("canvas.centerOnNode(node)"),
+        # 1.58.8：定位固定 224%，走 changeScale 才会同步工具栏百分比
+        self.assertIn("applyCanvasZoomPercent(canvas, zoomPercent)", body)
+        self.assertIn("const LOCATE_ZOOM_PERCENT = 224;", self.block)
+        self.assertLess(body.index("applyCanvasZoomPercent(canvas, zoomPercent)"),
+                        body.index("canvas.centerOnNode(node)"),
                         "先居中再改 scale 会把节点算到视口外")
         # centerOnNode 不在时按 litegraph 同一公式手算偏移，不能直接放弃定位
         self.assertIn("ds.offset[0] = -node.pos[0] - size[0] * 0.5 + width * 0.5 / (ds.scale * dpr);", body)
