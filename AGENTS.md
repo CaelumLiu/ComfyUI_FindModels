@@ -153,7 +153,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\pull.ps1
 新电脑首次使用：
 
 ```powershell
-git clone https://github.com/mclaughlinrosemary927/ComfyUI_FindModels.git
+git clone https://github.com/CaelumLiu/ComfyUI_FindModels.git
 cd ComfyUI_FindModels
 .\scripts\setup-dev.bat
 ```

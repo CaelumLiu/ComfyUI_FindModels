@@ -24,7 +24,7 @@
 |---|---|
 | 本地仓库 | `<workspace>/ComfyUI_FindModels` |
 | 实际插件目录 | `<ComfyUI>/custom_nodes/ComfyUI_FindModels` |
-| GitHub | `https://github.com/mclaughlinrosemary927/ComfyUI_FindModels` |
+| GitHub | `https://github.com/CaelumLiu/ComfyUI_FindModels` |
 | ComfyUI 模型根目录 | `<ComfyUI>/models` |
 | 外部模型库 | 用户在设置页选择，配置文件仅保存在本机 |
 | 最新测试 | `187 tests passed`（2026-11-27） |

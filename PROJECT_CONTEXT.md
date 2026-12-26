@@ -5,7 +5,7 @@
 ## 当前项目状态
 
 - 项目名：`ComfyUI_FindModels`
-- GitHub：`https://github.com/mclaughlinrosemary927/ComfyUI_FindModels`
+- GitHub：`https://github.com/CaelumLiu/ComfyUI_FindModels`
 - 主分支：`main`
 - 版本号：`1.58.9`（`pyproject.toml`）
 - 用途：扫描当前 ComfyUI 工作流，识别缺失模型与缺失节点，只显示尚未解决的依赖，并辅助加载、迁移、下载与安装。
@@ -145,7 +145,7 @@
 ## 新电脑首次拉取
 
 ```powershell
-git clone https://github.com/mclaughlinrosemary927/ComfyUI_FindModels.git
+git clone https://github.com/CaelumLiu/ComfyUI_FindModels.git
 cd ComfyUI_FindModels
 .\scripts\setup-dev.bat
 ```

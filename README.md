@@ -204,7 +204,7 @@
 
 ```bash
 cd ComfyUI/custom_nodes
-git clone https://github.com/mclaughlinrosemary927/ComfyUI_FindModels.git
+git clone https://github.com/CaelumLiu/ComfyUI_FindModels.git
 ```
 
 重启 ComfyUI 后，顶部运行栏（活动任务控件之后、属性面板开关之前）会出现一个常驻按钮。
@@ -410,7 +410,7 @@ Clone this repository into `ComfyUI/custom_nodes`:
 
 ```bash
 cd ComfyUI/custom_nodes
-git clone https://github.com/mclaughlinrosemary927/ComfyUI_FindModels.git
+git clone https://github.com/CaelumLiu/ComfyUI_FindModels.git
 ```
 
 Restart ComfyUI. A persistent button appears in the top run bar after the active-task
@@ -603,7 +603,7 @@ MIT
 
 ```bash
 cd ComfyUI/custom_nodes
-git clone https://github.com/mclaughlinrosemary927/ComfyUI_FindModels.git
+git clone https://github.com/CaelumLiu/ComfyUI_FindModels.git
 ```
 
 ComfyUI を再起動すると、上部実行バー（実行中タスクの制御の後、プロパティパネル切替の前）に
@@ -783,7 +783,7 @@ MIT
 
 ```bash
 cd ComfyUI/custom_nodes
-git clone https://github.com/mclaughlinrosemary927/ComfyUI_FindModels.git
+git clone https://github.com/CaelumLiu/ComfyUI_FindModels.git
 ```
 
 ComfyUI를 재시작하면 상단 실행 바(실행 중 작업 제어 뒤, 속성 패널 토글 앞)에 상시 버튼이 나타납니다.

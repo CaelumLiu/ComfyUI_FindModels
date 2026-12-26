@@ -9,7 +9,7 @@
 GitHub 仓库：
 
 ```text
-https://github.com/mclaughlinrosemary927/ComfyUI_FindModels
+https://github.com/CaelumLiu/ComfyUI_FindModels
 ```
 
 ## 需求演进
