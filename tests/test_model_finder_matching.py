@@ -9,7 +9,7 @@
 
 import unittest
 
-from model_finder import analyze, match_reference, Reference
+from model_finder import analyze, match_reference, Reference, visible_inactive
 
 
 WINDOWS_LORAS = ["Krea2-功能\\Krea2_Anything2RealCharacters-V3.safetensors"]
@@ -245,7 +245,13 @@ class InactiveNodeTests(unittest.TestCase):
         self.assertEqual([model["name"] for model in result["models_inactive"]], ["bypassed.safetensors"])
         self.assertEqual(result["summary"]["inactive_unresolved"], 1)
 
-    def test_inactive_duplicate_of_active_missing_is_not_double_counted(self):
+    def test_inactive_duplicate_is_kept_for_local_match_and_deduped_when_displaying(self):
+        """与 active 同名的旁路引用不能在 analyze 阶段提前丢弃：
+
+        active 项被本地匹配移出（自动改指向）后，旁路项就两头都消失 —— 不显示、也不被修复
+        （1.58.10 的线上问题：红框里的加载器模型没有识别到）。同名的去重移到扫描输出阶段，
+        按最终「缺失列表」做（visible_inactive），仍缺失的同名项只显示一次。
+        """
         payload = {"nodes": [
             {"id": 1, "type": "LoraLoaderModelOnly", "active": True,
              "widgets": [widget("same.safetensors", option_exact=False)]},
@@ -254,7 +260,15 @@ class InactiveNodeTests(unittest.TestCase):
         ]}
         result = analyze(payload, lambda category: [])
         self.assertEqual(len(result["models"]), 1)
-        self.assertEqual(result["models_inactive"], [])
+        # analyze 保留全部 inactive 条目，供本地匹配统一修复
+        self.assertEqual([m["name"] for m in result["models_inactive"]], ["same.safetensors"])
+        self.assertEqual([m["node_id"] for m in result["models_inactive"][0]["referencing_nodes"]], ["2"])
+        # 展示阶段：active 仍缺失时同名旁路条目不重复列；active 被移出后旁路条目要露出来
+        self.assertEqual(visible_inactive(result["models"], result["models_inactive"]), [])
+        self.assertEqual(
+            [m["name"] for m in visible_inactive([], result["models_inactive"])],
+            ["same.safetensors"],
+        )
 
 
 class ConnectedWidgetTests(unittest.TestCase):

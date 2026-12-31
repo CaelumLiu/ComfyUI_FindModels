@@ -683,12 +683,12 @@ def analyze(
             if reference not in refs:
                 refs.append(reference)
     unresolved = list(unresolved_by_name.values())
-    # 旁路 / 静音节点上的缺失单独汇总：不影响这一次运行，但要让用户知道「不是没识别到」
+    # 旁路 / 静音节点上的缺失单独汇总：不影响这一次运行，但要让用户知道「不是没识别到」。
+    # 不提前按「与 active 同名」丢弃：同名项很可能是本地已下载、只差改指向的文件，
+    # 本地匹配要一并修复并移出；展示阶段的同名去重交给 visible_inactive() 在扫描输出时做。
     inactive_by_name: dict[str, dict[str, Any]] = {}
     for item in inactive_results:
         if item["status"] not in {"adaptable", "missing"}:
-            continue
-        if item["name"].lower() in {model["name"].lower() for model in unresolved}:
             continue
         current = inactive_by_name.get(item["name"].lower())
         if current is None:
@@ -743,3 +743,21 @@ def analyze(
             and item["status"] in {"installed", "adaptable"}
         }),
     }
+
+
+def visible_inactive(
+    models: list[dict[str, Any]] | None,
+    models_inactive: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """展示用：旁路 / 静音节点上的缺失，与「缺失列表」同名的条目不重复列出。
+
+    analyze() 保留全部 inactive 条目，是为了让本地匹配统一修复同名的活跃/旁路引用；
+    去重必须等本地匹配移出「已就绪」项之后再按最终缺失名单做 —— 否则同名旁路项
+    在 active 项被移出后会两头都消失（既不显示也不参与自动改指向）。
+    """
+    active_names = {str(model.get("name") or "").lower() for model in models or []}
+    return [
+        model
+        for model in (models_inactive or [])
+        if str(model.get("name") or "").lower() not in active_names
+    ]

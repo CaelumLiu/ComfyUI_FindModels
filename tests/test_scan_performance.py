@@ -1300,5 +1300,183 @@ class QuarkCookieEncryptionTests(unittest.TestCase):
         self.assertFalse(fm._quark_cookie_path(fm._storage_key("client:bob")).exists())
 
 
+class DynamicWidgetLocalMatchTests(unittest.TestCase):
+    """1.58.11：动态节点（rgthree Power Lora Loader 等）的模型槽没有可解析的注册分类时，
+    本地已有文件仍要按模型自身分类匹配并给出要改成的实际相对路径；槽位里写错目录 / 大小写的，
+    应立即替换成本地实际相对路径（而不是报缺失）。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        fm._NODE_CATEGORY_CACHE.clear()
+        fm._LISTING_SET_CACHE.clear()
+        self.listings = {
+            "loras": [
+                "qwen/Qwen-Image-2.1-outfit-swap.safetensors",
+                "bfs_head_v1.1_qwen_2.1.safetensors",
+            ]
+        }
+        valid_safetensors(self.root / "qwen" / "Qwen-Image-2.1-outfit-swap.safetensors")
+        valid_safetensors(self.root / "bfs_head_v1.1_qwen_2.1.safetensors")
+        self.registered = {"loras": ([str(self.root)], {".safetensors"})}
+
+    def tearDown(self):
+        self.temp.cleanup()
+        fm._NODE_CATEGORY_CACHE.clear()
+        fm._LISTING_SET_CACHE.clear()
+
+    def payload(self, widgets=None, widgets_values=None):
+        node = {"id": "603", "type": "Power Lora Loader (rgthree)", "active": True}
+        if widgets is not None:
+            node["widgets"] = widgets
+        if widgets_values is not None:
+            node["widgets_values"] = widgets_values
+        return {"nodes": [node]}
+
+    def model(self, name, refs):
+        return {
+            "name": name,
+            "category": "loras",
+            "node_type": "Power Lora Loader (rgthree)",
+            "status": "adaptable",
+            "match": {"reason": "exact_filename"},
+            "referencing_nodes": refs,
+            "count": len(refs),
+        }
+
+    def run_match(self, payload, models):
+        with patch.object(folder_paths, "folder_names_and_paths", self.registered), patch.object(
+            folder_paths, "get_filename_list", lambda category: list(self.listings.get(category, []))
+        ), patch.object(
+            folder_paths, "get_folder_paths", lambda category: [str(self.root)]
+        ), patch.object(
+            fm, "_node_category_candidates", return_value=[]
+        ), patch.object(fm, "_node_registered_category", return_value=None):
+            return fm._match_local_models(payload, models, [self.root])
+
+    def test_dynamic_loader_slot_relinks_to_actual_local_path(self):
+        payload = self.payload(widgets=[{
+            "name": "lora_1", "type": "custom",
+            "value": {"on": True, "lora": "qwen21\\qwen-image-2.1-outfit-swap.safetensors", "strength": 1.0},
+        }])
+        model = self.model(
+            "qwen21/qwen-image-2.1-outfit-swap.safetensors",
+            [{"node_id": "603", "widget": "lora_1", "node_type": "Power Lora Loader (rgthree)"}],
+        )
+        result = self.run_match(payload, [model])
+        self.assertEqual(len(result["ready"]), 1)
+        reference = result["ready"][0]["references"][0]
+        self.assertEqual(reference["widget"], "lora_1")
+        self.assertEqual(reference["relative_name"], "qwen/Qwen-Image-2.1-outfit-swap.safetensors")
+        self.assertTrue(reference["needs_relink"])
+        self.assertNotIn("path", reference)
+
+    def test_nested_widgets_values_slot_without_widget_name_is_matched(self):
+        payload = self.payload(widgets_values=[
+            {"on": True, "lora": "qwen21\\bfs_head_v1.1_qwen_2.1.safetensors", "strength": 1.0}
+        ])
+        model = self.model(
+            "qwen21/bfs_head_v1.1_qwen_2.1.safetensors",
+            [{"node_id": "603", "widget": None, "node_type": "Power Lora Loader (rgthree)"}],
+        )
+        result = self.run_match(payload, [model])
+        self.assertEqual(len(result["ready"]), 1)
+        reference = result["ready"][0]["references"][0]
+        self.assertIsNone(reference["widget"])
+        self.assertEqual(reference["relative_name"], "bfs_head_v1.1_qwen_2.1.safetensors")
+        self.assertTrue(reference["needs_relink"])
+
+    def test_slot_already_pointing_at_local_file_needs_no_relink(self):
+        payload = self.payload(widgets=[{
+            "name": "lora_1", "type": "custom",
+            "value": {"on": True, "lora": "bfs_head_v1.1_qwen_2.1.safetensors", "strength": 1.0},
+        }])
+        model = self.model(
+            "qwen21/bfs_head_v1.1_qwen_2.1.safetensors",
+            [{"node_id": "603", "widget": "lora_1", "node_type": "Power Lora Loader (rgthree)"}],
+        )
+        result = self.run_match(payload, [model])
+        self.assertEqual(len(result["ready"]), 1)
+        self.assertFalse(result["ready"][0]["references"][0]["needs_relink"])
+
+    def test_metadata_only_reference_without_widget_is_not_relinked(self):
+        """只出现在内嵌元数据 properties.models 里、控件值里没有的引用：不参与本地改指向。"""
+        payload = self.payload(widgets_values=[""])
+        model = self.model(
+            "qwen21/bfs_head_v1.1_qwen_2.1.safetensors",
+            [{"node_id": "603", "widget": None, "node_type": "Power Lora Loader (rgthree)"}],
+        )
+        result = self.run_match(payload, [model])
+        self.assertEqual(result, {"ready": [], "relink": []})
+
+
+class InactiveLocalMatchTests(unittest.TestCase):
+    """1.58.10：旁路 / 静音节点上的模型引用也要参与本地识别与自动改指向。
+
+    线上场景：同一个模型，活跃节点引用的是正确路径，旁路节点引用的是不存在的子目录
+    （如 qwen21 子目录）。旧逻辑只把 result["models"]（活跃）交给本地匹配，且 analyze 里
+    同名旁路项被提前抑制 —— 活跃项修好后旁路项既不显示也不被修，ComfyUI 红框还在，
+    插件面板却写「未发现缺失模型」。
+    """
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        fm._NODE_CATEGORY_CACHE.clear()
+        fm._LISTING_SET_CACHE.clear()
+
+    def tearDown(self):
+        self.temp.cleanup()
+        fm._NODE_CATEGORY_CACHE.clear()
+        fm._LISTING_SET_CACHE.clear()
+
+    def test_models_inactive_entry_is_matched_and_relinked(self):
+        """models_inactive 的条目结构和 models 一致（status / match / referencing_nodes），
+        _match_local_models 直接可用，并给出要改成的真实相对路径。"""
+        valid_safetensors(self.root / "qwen" / "v16_int8_convrot.safetensors")
+        payload = {"nodes": [{
+            "id": "9", "type": "UNETLoader", "active": False,
+            "widgets": [{"name": "unet_name", "value": "qwen21\\v16_int8_convrot.safetensors",
+                         "model_selector": True, "option_exact": False}],
+        }]}
+        model = {
+            "name": "qwen21/v16_int8_convrot.safetensors",
+            "category": "diffusion_models",
+            "node_type": "UNETLoader",
+            "status": "adaptable",
+            "match": {"reason": "exact_filename"},
+            "referencing_nodes": [{"node_id": "9", "widget": "unet_name", "node_type": "UNETLoader"}],
+            "count": 1,
+        }
+        with patch.object(folder_paths, "get_filename_list",
+                          lambda category: ["qwen/v16_int8_convrot.safetensors"]), patch.object(
+            folder_paths, "get_folder_paths", lambda category: [str(self.root)]
+        ), patch.object(fm, "_node_registered_category", return_value="diffusion_models"):
+            local = fm._match_local_models(payload, [model], [self.root])
+        self.assertEqual(len(local["ready"]), 1)
+        reference = local["ready"][0]["references"][0]
+        self.assertEqual(reference["node_id"], "9")
+        self.assertEqual(reference["relative_name"], "qwen/v16_int8_convrot.safetensors")
+        self.assertTrue(reference["needs_relink"])
+        self.assertNotIn("path", reference)
+
+    def test_scan_route_feeds_inactive_models_into_local_match_and_prunes_visible(self):
+        import inspect
+
+        source = inspect.getsource(fm.scan_models)
+        self.assertIn('*(result.get("models_inactive") or [])', source)
+        self.assertIn('result["models_inactive"] = [', source)
+        self.assertIn('result["models_inactive"] = visible_inactive(result["models"], result.get("models_inactive"))', source)
+        self.assertIn('"inactive_unresolved": len(result["models_inactive"])', source)
+
+    def test_local_scan_route_feeds_inactive_models_into_local_match(self):
+        import inspect
+
+        source = inspect.getsource(fm.local_scan)
+        self.assertIn('*(result.get("models_inactive") or [])', source)
+        self.assertIn("inactive_remaining = visible_inactive(remaining, [", source)
+        self.assertIn('"inactive_unresolved": len(inactive_remaining)', source)
+
+
 if __name__ == "__main__":
     unittest.main()

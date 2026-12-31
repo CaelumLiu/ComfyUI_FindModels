@@ -28,7 +28,16 @@ import folder_paths
 from server import PromptServer
 
 from . import plugin_market
-from .model_finder import MODEL_EXTENSIONS, analyze, basename, is_model_name, normalize_path, normalized_stem
+from .model_finder import (
+    CATEGORY_ALIASES,
+    MODEL_EXTENSIONS,
+    analyze,
+    basename,
+    is_model_name,
+    normalize_path,
+    normalized_stem,
+    visible_inactive,
+)
 from .node_installer import (
     COMFY_MANAGER_NODE_MAP_URL,
     GITHUB_SEARCH_URL,
@@ -1439,6 +1448,64 @@ def _value_already_targets(value: Any, target: str) -> bool:
     return False
 
 
+def _model_fallback_categories(model: dict[str, Any]) -> list[str]:
+    """节点控件注册分类解析不出来时的兜底：按模型自身分类（及其别名）的注册目录去找。
+
+    rgthree 的 Power Lora Loader 等动态节点用 FlexibleOptionalInputType 或前端自取列表，
+    INPUT_TYPES 里读不到具体模型目录，以前这里得到空候选，本地已有文件也一律跳过 ——
+    面板把它们报成缺失，槽位里的旧目录名（如 qwen21/）永远不会被改成实际相对路径。
+    """
+    raw_category = str(model.get("category") or "")
+    if not raw_category or raw_category == "unknown":
+        return []
+    categories: list[str] = []
+    for candidate in (raw_category, *CATEGORY_ALIASES.get(raw_category, ())):
+        actual = _registered_category(candidate)
+        if actual and actual not in categories:
+            categories.append(actual)
+    return categories
+
+
+def _node_model_values(payload: dict[str, Any], node_id: Any, model_name: Any) -> list[str]:
+    """节点控件值里所有指向该模型的字符串（含嵌在字典 / 数组里的动态槽位，如 rgthree LoRA 行）。
+
+    没有控件名的引用（widget=None，来自 widgets_values 的嵌套结构）靠它确认「控件里确实还写着这个模型」。
+    仅出现在内嵌元数据（properties.models）里的引用在节点控件里找不到值，不会参与自动改指向。
+    """
+    wanted_path = normalize_path(str(model_name or "")).casefold()
+    wanted_base = basename(str(model_name or "")).casefold()
+    if not wanted_base:
+        return []
+    node = next(
+        (
+            item
+            for item in (payload.get("nodes") or [])
+            if isinstance(item, dict) and str(item.get("id")) == str(node_id)
+        ),
+        None,
+    )
+    if not isinstance(node, dict):
+        return []
+    hits: list[str] = []
+
+    def collect(item: Any) -> None:
+        if isinstance(item, str):
+            if basename(item).casefold() == wanted_base or normalize_path(item).casefold() == wanted_path:
+                hits.append(item)
+        elif isinstance(item, list):
+            for nested in item:
+                collect(nested)
+        elif isinstance(item, dict):
+            for nested in item.values():
+                collect(nested)
+
+    for widget in node.get("widgets") or []:
+        if isinstance(widget, dict):
+            collect(widget.get("value"))
+    collect(node.get("widgets_values"))
+    return hits
+
+
 def _match_local_models(
     payload: dict[str, Any],
     models: list[dict[str, Any]],
@@ -1466,14 +1533,22 @@ def _match_local_models(
         wanted = basename(str(model.get("name") or "")).casefold()
         if not wanted:
             continue
-        references = [
+        raw_references = [
             reference
             for reference in (
                 model.get("referencing_nodes")
                 or ({"node_id": model.get("node_id"), "widget": model.get("widget"), "node_type": model.get("node_type")},)
             )
-            if isinstance(reference, dict) and reference.get("node_id") is not None and reference.get("widget")
+            if isinstance(reference, dict) and reference.get("node_id") is not None
         ]
+        # 每条引用带上「节点控件里当前写着这个模型的值」：命名控件直接按控件名取；
+        # 无控件名的引用（widgets_values 嵌套结构）只在节点控件里确实还有该值时才参与匹配，
+        # 仅出现在内嵌元数据里的引用不参与自动改指向。
+        references: list[tuple[dict[str, Any], list[str]]] = []
+        for reference in raw_references:
+            nested_values = [] if reference.get("widget") else _node_model_values(payload, reference.get("node_id"), model.get("name"))
+            if reference.get("widget") or nested_values:
+                references.append((reference, nested_values))
         if not references:
             continue
         expected = _trusted_expected_size(model)
@@ -1481,7 +1556,7 @@ def _match_local_models(
         # 也要把控件值改成选项里的字面写法，否则组合框校验依旧判它缺失。
         spelling_hint = (model.get("match") or {}).get("reason") == "path_spelling"
         matched: list[dict[str, Any]] = []
-        for reference in references:
+        for reference, nested_values in references:
             reference_type = reference.get("node_type")
             reference_widget = reference.get("widget")
             categories = list(_node_category_candidates(reference_type, reference_widget, model.get("name")))
@@ -1489,6 +1564,10 @@ def _match_local_models(
             if resolved:
                 # 已确定的分类排第一：同一个文件在多个候选目录下都列得出时，用它的相对路径
                 categories = [resolved, *(category for category in categories if category != resolved)]
+            if not categories:
+                # 节点注册分类解析不出来（rgthree Power Lora Loader 等动态节点）：按模型自身分类去找，
+                # 仍以该分类注册目录的 get_filename_list 能列出、文件真实有效为准，不凭名字猜。
+                categories = _model_fallback_categories(model)
             found: dict[str, tuple[str, str, str, int]] = {}
             for category in categories:
                 for relative_name, path, size in _loadable_exact_files(category, wanted, expected, filename_list):
@@ -1497,15 +1576,20 @@ def _match_local_models(
             if len(found) != 1:
                 continue
             category, relative_name, path, size = next(iter(found.values()))
-            current = _widget_current_value(payload, reference.get("node_id"), reference.get("widget"))
+            if nested_values:
+                current: Any = nested_values[0]
+                already_targets = all(_value_already_targets(value, relative_name) for value in nested_values)
+            else:
+                current = _widget_current_value(payload, reference.get("node_id"), reference_widget)
+                already_targets = _value_already_targets(current, relative_name)
             matched.append({
                 "node_id": str(reference.get("node_id")),
-                "widget": str(reference.get("widget")),
+                "widget": str(reference_widget) if reference_widget else None,
                 "node_type": reference.get("node_type"),
                 "category": category,
                 "relative_name": relative_name,
                 "current_value": current if isinstance(current, str) else None,
-                "needs_relink": spelling_hint or not _value_already_targets(current, relative_name),
+                "needs_relink": spelling_hint or not already_targets,
                 "path": path,
                 "size": size,
             })
@@ -2674,9 +2758,16 @@ async def scan_models(request: web.Request) -> web.Response:
             or ((active_job or {}).get("total"))
         )
     timings["external_index"] = round(time.perf_counter() - started - sum(timings.values()), 3)
-    # 本地模型识别：已下载到模型目录、只是嵌套在子目录里的同名文件，确认可加载后从缺失列表移出
+    # 本地模型识别：已下载到模型目录、只是嵌套在子目录里的同名文件，确认可加载后从缺失列表移出。
+    # 旁路 / 静音（inactive）节点上的引用同样纳入：它们在 ComfyUI 里照样标红框，也应自动改指向本地已有文件
     local_roots = _load_local_scan_roots()
-    local = await asyncio.to_thread(_match_local_models, payload, result["models"], local_roots, filename_list)
+    local = await asyncio.to_thread(
+        _match_local_models,
+        payload,
+        [*result["models"], *(result.get("models_inactive") or [])],
+        local_roots,
+        filename_list,
+    )
     if local["ready"]:
         # 按引用名精确移出（不能用 basename：不同目录下同名但未确认的引用要留在列表里）
         ready_keys = {str(item.get("name") or "").replace("\\", "/").casefold() for item in local["ready"]}
@@ -2685,7 +2776,14 @@ async def scan_models(request: web.Request) -> web.Response:
             for model in result["models"]
             if str(model.get("name") or "").replace("\\", "/").casefold() not in ready_keys
         ]
+        result["models_inactive"] = [
+            model
+            for model in (result.get("models_inactive") or [])
+            if str(model.get("name") or "").replace("\\", "/").casefold() not in ready_keys
+        ]
         result["summary"] = {**result.get("summary", {}), "unresolved": len(result["models"])}
+    result["models_inactive"] = visible_inactive(result["models"], result.get("models_inactive"))
+    result["summary"] = {**result.get("summary", {}), "inactive_unresolved": len(result["models_inactive"])}
     if result["models"] and local_roots and not quick:
         # 同名文件存在于扫描目录的其他位置（该节点读不到）：只提示位置，不自动处理。
         # 这份全盘索引是纯提示，代价却是一次全盘遍历 —— 快速扫描不付这份成本，
@@ -2758,13 +2856,24 @@ async def local_scan(request: web.Request) -> web.Response:
     )
     timings["analyze"] = round(time.perf_counter() - started - sum(timings.values()), 3)
     roots = _load_local_scan_roots()
-    local = await asyncio.to_thread(_match_local_models, payload, result["models"], roots, filename_list)
+    local = await asyncio.to_thread(
+        _match_local_models,
+        payload,
+        [*result["models"], *(result.get("models_inactive") or [])],
+        roots,
+        filename_list,
+    )
     ready_keys = {str(item.get("name") or "").replace("\\", "/").casefold() for item in local["ready"]}
     remaining = [
         model
         for model in result["models"]
         if str(model.get("name") or "").replace("\\", "/").casefold() not in ready_keys
     ]
+    inactive_remaining = visible_inactive(remaining, [
+        model
+        for model in (result.get("models_inactive") or [])
+        if str(model.get("name") or "").replace("\\", "/").casefold() not in ready_keys
+    ])
     timings["total"] = round(time.perf_counter() - started, 3)
     return web.json_response({
         "local_ready": local["ready"],
@@ -2772,6 +2881,7 @@ async def local_scan(request: web.Request) -> web.Response:
         "local_roots": [str(root) for root in roots],
         # 仍缺失的数量：设置页的计数直接用它，不必再跑一次完整扫描
         "unresolved": len(remaining),
+        "inactive_unresolved": len(inactive_remaining),
         "models_total": len(result["models"]),
         "timings": timings,
     })

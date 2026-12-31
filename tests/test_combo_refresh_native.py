@@ -73,6 +73,16 @@ class NativeMissingModelRefreshTests(unittest.TestCase):
                 f"{forbidden} 会拉全量 /object_info，页面会僵住几十秒",
             )
 
+    def test_relink_path_refreshes_native_missing_models(self):
+        """本地匹配把控件值改成真实相对路径后，同样要重算缺失模型账本，否则红框不撤。"""
+        self.assertIn(".then(async (outcome) => {", self.js)
+        self.assertIn('await refreshNativeMissingModels("relink")', self.js)
+        self.assertRegex(
+            self.js,
+            r"if \(outcome\.relinked\) \{\s*(?://[^\r\n]*\n\s*)*await refreshNativeMissingModels\(\"relink\"\);",
+            "必须在 relink 成功（outcome.relinked）后、且只重算账本，不拉全量定义",
+        )
+
     def test_adopt_only_path_also_refreshes(self):
         """没有 refreshTypes、只补了值的那条分支同样要重算，否则红框还在。"""
         body = function_body(self.js, "syncCombosWithScan")

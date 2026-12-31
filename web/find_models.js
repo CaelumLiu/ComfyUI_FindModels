@@ -6178,7 +6178,13 @@ function render(result) {
   if (!result.relinkHandled) {
     // 只对服务端刚返回的结果执行一次自动改指向；列表刷新时的重复渲染不再触发
     result.relinkHandled = true;
-    relinkConfirmedLocalModels([...localReady, ...(result.local_relink || [])]).then((outcome) => {
+    relinkConfirmedLocalModels([...localReady, ...(result.local_relink || [])]).then(async (outcome) => {
+      if (outcome.relinked) {
+        // 改指向同样是控件值变了：ComfyUI 的缺失模型账本只在加载 / 刷新时算一次，
+        // 不通知它重算，旁路 / 静音节点上的红框不会自己撤（与 1.58.7 下拉重载同源）。
+        // 这里只重算账本：不重载定义、不拉网络。
+        await refreshNativeMissingModels("relink");
+      }
       // 改指向成功后节点已经能加载，加载那一刻弹的「缺少所需的模型文件」就成了错的旧状态。
       // 原生提示是加载后一两秒才挂上去的，补两次重试，否则会漏在同一帧前后。
       if (outcome.names?.length) {

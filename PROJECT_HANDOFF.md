@@ -1,8 +1,8 @@
 # ComfyUI_FindModels 项目交接文档
 
-> 更新时间：2026-12-10
+> 更新时间：2026-12-31
 > 当前分支：`main`
-> 当前项目版本：`1.58.9`
+> 当前项目版本：`1.58.11`
 > 上一发布基线：`v1.26.9`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -208,6 +208,8 @@ flowchart LR
   同步百分比，差别在夹取与锚点）。定位固定 224%（`LOCATE_ZOOM_PERCENT`），经 `applyCanvasZoomPercent()` →
   `changeScale(2.24, 视口中心)`；已在目标档位先比对再跳过，避免连点白标脏。该档位**只给定位用**，
   不写全局默认值、不改缩放设置项，别的操作仍按用户当前档位（不传 `zoomPercent` 时保持「越界才纠正到 85%」）。
+- **动态节点（rgthree Power Lora Loader 等）的模型槽：节点注册分类解析不出来时，按模型自身分类兜底，再谈无控件名引用（1.58.11）**：这类节点用 `FlexibleOptionalInputType` / 前端自取列表，`INPUT_TYPES` 里没有 `get_filename_list()`，`_node_category_candidates()` 返回空 —— 若只用它，本地文件再全也被 `_match_local_models()` 整个跳过，面板报缺失且槽位里的旧目录名永不改正。候选为空时用 `_model_fallback_categories()` 按 `model["category"]` + `CATEGORY_ALIASES` 找**已注册目录**，仍以 `get_filename_list` 能列出 + 文件真实有效 + 候选唯一为准。`widget=None` 的嵌套槽引用不再被过滤，但只在 `_node_model_values()` 确认节点控件值里确实写着该模型时才参与（纯元数据引用不参与）；无论命名控件还是嵌套值，`needs_relink` 都按实际指向判定，前端按名字或控件值命中后递归替换。
+- **旁路 / 静音节点的模型引用同样走本地匹配，再谈展示去重（1.58.10）**：`analyze()` 不再按「与 active 同名」提前丢弃 `models_inactive`，否则同一模型活跃节点修好、旁路节点两头都消失（既不显示也不自动改指向，ComfyUI 红框照旧）。`scan_models` / `local_scan` 把 `models` 与 `models_inactive` 合并交给 `_match_local_models`，按 `ready_keys` 从两边同时剪除后，再用 `visible_inactive(models, models_inactive)` 做展示阶段的同名去重并同步 `inactive_unresolved`。前端 relink 成功后还要 `await refreshNativeMissingModels("relink")` 重算缺失模型账本（不重载定义、不拉网络），否则红框不撤。
 - **红框 = ComfyUI 缺失模型账本，改完下拉必须让它重算（1.58.7）**：节点红框由 `node.has_errors` 驱动，
   而 `has_errors` 来自 `useNodeErrorFlagSync` → `reconcileNodeErrorFlags`，输入含 `missingModelNodeIds`。
   只换 `widget.options.values`（`app.reloadNodeDefs`）**不会**让账本重算，症状是「面板缺失 0、节点照旧红」。
